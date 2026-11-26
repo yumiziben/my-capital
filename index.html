@@ -184,7 +184,8 @@
     margin: 0 3px 0 8px; vertical-align: middle;
   }
   .chart-canvas { display: block; width: 100%; height: 132px; touch-action: none; }
-  .chart-canvas.kline { height: 172px; cursor: crosshair; }
+  .chart-canvas.kline { height: 172px; cursor: grab; }
+  .chart-canvas.kline:active { cursor: grabbing; }
   /* K 线左上角实时涨幅：日环比口径（相对昨收），红涨绿跌 */
   .nav-num { font-size: 17px; font-weight: 700; letter-spacing: -.3px; line-height: 1.2; }
   .nav-num.up { color: var(--chart-up); }
@@ -503,11 +504,11 @@
         </div>
       </div>
 
-      <!-- ===== 实时资产分时图（Canvas 折线） ===== -->
+      <!-- ===== 今日收支分时图（Canvas 折线） ===== -->
       <div class="charts">
         <div class="chart-block">
           <div class="chart-head">
-            <div class="card-title">实时资产分时图</div>
+            <div class="card-title">今日收支分时图</div>
           </div>
           <canvas id="lineChart" class="chart-canvas"></canvas>
         </div>
@@ -523,7 +524,7 @@
               <i style="background:var(--chart-flat)"></i>平
             </div>
           </div>
-          <canvas id="klineChart" class="chart-canvas kline"></canvas>
+          <canvas id="klineChart" class="chart-canvas kline" title="左右拖动平移历史 · 滚轮/双指缩放 · 双击回到今天"></canvas>
         </div>
       </div>
     </div>
@@ -876,6 +877,13 @@ function todayStr(d) {
 }
 function money(v) {
   return '¥' + Number(v || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+/* 带正负号的金额：+¥123.45 / -¥67.89 / ¥0.00（今日净收支用） */
+function signMoney(v) {
+  return (v > 0.005 ? '+' : (v < -0.005 ? '-' : '')) + money(Math.abs(v));
+}
+function signShort(v) {
+  return (v > 0.005 ? '+' : (v < -0.005 ? '-' : '')) + shortMoney(Math.abs(v));
 }
 function round2(v) { return Math.round(v * 100) / 100; }
 function getAcc(id) {
@@ -1328,16 +1336,19 @@ function chartTheme() {
 }
 
 /* =========================================================
- *  今日分时：数据源 = 今天 0 点开盘 → 现在
- *  旧版只保留最近 200 秒的滚动采样数组，一刷新就丢、没有连贯感；
- *  现在【不存任何历史采样】，每次需要时从流水 + 虚拟工资回放重建：
- *    - 开盘 = 今天 00:00 的总资产（= 当前余额 − 今天流水影响；昨晚结算、已有负债全在余额里）；
- *    - 分钟级采样（全天最多 360 档）+ 今天每笔流水的精确跳变点，流水只遍历今天的 tx.ts；
- *    - 实时点（当前动态总资产）绘制时每秒追加，红绿跳动只影响今天；
- *    - 跨天自动重置：day 变了整个序列重建，天然从新一天 0 点开始画。
+ *  今日收支分时：数据源 = 今天 0 点（0 元）→ 现在
+ *  【口径】每天 00:00 归零重置，只画"当天"的收支累计：
+ *    曲线值 = 当天资产 − 今天 0 点资产 = 今日收入 − 今日支出（累计），
+ *    总资产不再出现在这张图上（长期趋势交给日 K 线）。
+ *  实现【不存任何历史采样】，每次需要时从流水 + 虚拟工资回放重建：
+ *    - 曲线从 0 出发（今天 0 点）；
+ *    - 分钟级采样（全天最多 360 档）+ 今天每笔流水的精确跳变点，
+ *      流水只遍历今天的 tx.ts；转账 txEffect=0 → 平段，自动对冲；
+ *    - 实时点（今日净收支，含虚拟工资累加）绘制时每秒追加；
+ *    - 跨天自动重置：day 变了整个序列重建，天然从新一天 0 元开始。
  *  日 K 线继续承载长期历史趋势，两者互不影响。
  * ========================================================= */
-var todaySeries = { day: '', ver: -1, min: -1, pts: [] };   // 分钟级采样缓存（不含实时点）
+var todaySeries = { day: '', ver: -1, min: -1, open0: 0, pts: [] };   // 分钟级采样缓存（今日净收支，不含实时点）
 
 function rebuildTodaySeries(today, now, baseNet, settleTs, todayStart) {
   var elapsed = Math.max(1000, now - todayStart);
@@ -1345,7 +1356,8 @@ function rebuildTodaySeries(today, now, baseNet, settleTs, todayStart) {
 
   /* 开盘 = 今天 00:00 的总资产 = 当前静态净资产 − 今天流水的净资产影响。
    * 昨天的一切（昨晚自动结算、已有负债、历史涨跌）都已经体现在当前余额里，
-   * 这里只减去"今天发生的部分"——昨天的暴跌暴涨绝不可能渗进今天的曲线。 */
+   * 这里只减去"今天发生的部分"——昨天的暴跌暴涨绝不可能渗进今天的曲线。
+   * 曲线值 = 资产(t) − 开盘，所以 0 点起步恒为 0 元。 */
   var open0 = baseNet;
   var txs = [];
   for (var q = 0; q < transactions.length; q++) {
@@ -1362,7 +1374,8 @@ function rebuildTodaySeries(today, now, baseNet, settleTs, todayStart) {
     return (settleTs !== undefined && t < settleTs) ? earnedRaw(t) : 0;
   }
 
-  /* 单次双指针合并：分钟采样 × 流水精确跳变点（转账零影响 → 平段点） */
+  /* 单次双指针合并：分钟采样 × 流水精确跳变点（转账零影响 → 平段点）
+   * 输出全部为【今日净收支】（相对开盘的偏移），起点恒 = 0 */
   var pts = [];
   var cum = 0, k = 0;
   for (var i = 0; i <= n; i++) {
@@ -1370,18 +1383,18 @@ function rebuildTodaySeries(today, now, baseNet, settleTs, todayStart) {
     while (k < txs.length && txs[k].ts <= t) {
       var tt = txs[k].ts;
       cum += txEffect(txs[k]);
-      pts.push({ ts: tt, v: open0 + cum + earnedAt(tt) });
+      pts.push({ ts: tt, v: round2(cum + earnedAt(tt)) });
       k++;
     }
-    pts.push({ ts: t, v: open0 + cum + earnedAt(t) });
+    pts.push({ ts: t, v: round2(cum + earnedAt(t)) });
   }
   while (k < txs.length) {                      // 兜底：采样边界四舍五入漏掉的尾笔
     var tt2 = txs[k].ts;
     cum += txEffect(txs[k]);
-    pts.push({ ts: tt2, v: open0 + cum + earnedAt(tt2) });
+    pts.push({ ts: tt2, v: round2(cum + earnedAt(tt2)) });
     k++;
   }
-  todaySeries = { day: today, ver: txVersion, min: Math.floor(now / 60000), pts: pts };
+  todaySeries = { day: today, ver: txVersion, min: Math.floor(now / 60000), open0: open0, pts: pts };
 }
 
 function prepareCanvas(cv) {
@@ -1436,17 +1449,19 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-/* 图一：今日资产分时（今天 0 点开盘 → 现在，数据源 currentVirtualAsset）
+/* 图一：今日收支分时（今天 0 点 = 0 元 → 现在，只画当天净收支累计）
  * 规则：
- *   1) X 轴 = 今天 00:00（自然日零点）→ 现在，0 点就落在绘图区左边缘；
+ *   1) 口径 = 当天资产 − 今天 0 点资产，即"今日收入 − 今日支出"的累计曲线，
+ *      每天 00:00 归零重置，总资产不再出现在这张图上（长期趋势看日 K 线）；
+ *   2) X 轴 = 今天 00:00（自然日零点）→ 现在，0 点就落在绘图区左边缘，
  *      左下角刻度固定为"开盘 00:00"，右下角为"现在"——夜间的收支也如实呈现；
- *   2) 曲线从开盘（0 点资产）连到现在，刷新不丢、跨天自动重置；
- *   3) Y 轴自适应包含今日最高 / 最低点；跨度不足 200 元（MIN_SPAN）时以最新值为中心
- *      强制扩展，日常小波动不会被极度拉伸；
- *   4) 二次贝塞尔中点平滑（面积与实线共用）：日常收益呈现连续弧度，
+ *   3) 虚拟工资照常累加（这是"收入"），转账 txEffect=0 呈现平段（账户对冲）；
+ *   4) Y 轴自适应包含今日最高 / 最低点，起点 0 恒在轴范围内；
+ *      跨度不足 200 元（MIN_SPAN）时以最新值为中心强制扩展，日常小波动不被极度拉伸；
+ *   5) 二次贝塞尔中点平滑（面积与实线共用）：日常收益呈现连续弧度，
  *      极端瞬间跳变（如秒级记入大额负债）在拐弯处收窄，但整体依旧陡峭；
- *   5) 右侧刻度：Y 轴跨度 < 10000 时直接显示绝对金额，否则用"万"缩写；
- *      刻度 + 实时金额药丸的留白按文字实测宽度动态计算，任何屏幕不裁切。 */
+ *   6) 右侧刻度：Y 轴跨度 < 10000 时直接显示绝对金额，否则用"万"缩写；
+ *      实时金额药丸带正负号、红正绿负（国内惯例），留白按文字实测宽度动态计算。 */
 function drawLineChart(nowMs) {
   var cv = $('lineChart');
   if (!cv || !cv.clientWidth) return;
@@ -1461,17 +1476,17 @@ function drawLineChart(nowMs) {
 
   ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
 
-  /* ---- 数据：分钟级采样缓存 + 每秒追加的实时点 ----
-   * 缓存失效：跨天（自动重置）/ 流水变动 / 跨分钟 → 重建回放序列 */
+  /* ---- 数据：分钟级采样缓存（今日净收支） + 每秒追加的实时点 ----
+   * 缓存失效：跨天（自动归零重置）/ 流水变动 / 跨分钟 → 重建回放序列 */
   if (todaySeries.day !== today || todaySeries.ver !== txVersion ||
       todaySeries.min !== Math.floor(now / 60000)) {
     rebuildTodaySeries(today, now, baseNet, settleTs, todayStart);
   }
   var pts = todaySeries.pts.slice();
-  pts.push({ ts: now, v: currentVirtualAsset });
+  pts.push({ ts: now, v: round2(currentVirtualAsset - (todaySeries.open0 || 0)) });  // 实时点：今日净收支
   if (pts.length < 2) return;
 
-  var lastV = currentVirtualAsset;
+  var lastV = pts[pts.length - 1].v;
 
   /* ---- 1. Y 轴：今日最高 / 最低自适应 ---- */
   var vLo = Infinity, vHi = -Infinity;
@@ -1500,10 +1515,10 @@ function drawLineChart(nowMs) {
   /* ---- 2. 右侧留白：按刻度与标签文字实测宽度算，杜绝数字被切断 ---- */
   var tagFont = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.font = tagFont;
-  var tagText = money(lastV);
+  var tagText = signMoney(lastV);
   var tagCap = Math.max(58, Math.min(W * 0.34, 124));       // 标签最宽不超过画布 1/3
-  if (ctx.measureText(tagText).width + 14 > tagCap) tagText = '¥' + shortMoney(lastV);
-  if (ctx.measureText(tagText).width + 14 > tagCap) tagText = shortMoney(lastV);
+  if (ctx.measureText(tagText).width + 14 > tagCap) tagText = signShort(lastV);
+  if (ctx.measureText(tagText).width + 14 > tagCap) tagText = shortMoney(Math.abs(lastV));
   var tagW = ctx.measureText(tagText).width + 14;
 
   var axisFont = '9px -apple-system, sans-serif';
@@ -1629,9 +1644,9 @@ function drawLineChart(nowMs) {
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
-  /* ---- 实时金额：画在右侧留白里的药丸标签（既不裁切，也不压住曲线） ---- */
+  /* ---- 实时金额：画在右侧留白里的药丸标签（红=今日净收入，绿=净支出，灰=持平） ---- */
   roundRectPath(ctx, tagX, tagY, tagW, tagH, 5);
-  ctx.fillStyle = tc.line;
+  ctx.fillStyle = lastV > 0.005 ? tc.up : (lastV < -0.005 ? tc.down : tc.line);
   ctx.fill();
   ctx.fillStyle = tc.dark ? '#0f1216' : '#ffffff';
   ctx.font = tagFont;
@@ -1646,8 +1661,19 @@ function drawLineChart(nowMs) {
  * Close = 当天末尾资产；今天则绑定 currentVirtualAsset，每秒实时跳动
  * High / Low = 当天内所有流水发生时刻 + 开收盘的资产极值（含实时工资累加）
  */
-var klineHover = -1;    // 悬停/点按选中的蜡烛索引
+var klineHover = -1;    // 悬停/点按选中的蜡烛索引（可视窗口内的下标）
 var klineGeom = null;   // 命中检测用的几何信息 { padL, slot, n }
+/* 可视窗口（股票软件式平移/缩放）：
+ * count = 窗口内蜡烛根数（缩放改它），right = 窗口最后一根在全部蜡烛里的下标（平移改它）。
+ * 贴着最右端时新的一天自动跟随；被拖去回看历史则不跟随，双击回到今天。 */
+var klineView = { len: 0, count: 0, right: 0, dragAcc: 0 };
+
+/* 横向自适应显示天数：窄屏 7 天，宽屏最多 15 天（按画布宽度估算） */
+function klineAutoN() {
+  var cv = $('klineChart');
+  var w = (cv && cv.clientWidth) || 320;
+  return Math.max(4, Math.min(15, Math.floor((w - 8 - 56) / 42)));
+}
 
 /* 单笔流水对总净资产的影响：收入 +、支出 −、转账（含还款）0 —— 账户内部对冲 */
 function txEffect(tx) {
@@ -1806,14 +1832,25 @@ function drawKlineChart(nowMs) {
   var all = buildDailyCandles(nowMs || Date.now());
   if (!all.length) return;
 
-  // 横向自适应显示天数：窄屏 7 天，宽屏最多 15 天（右边距先按估值预留，下面再按刻度文字精算）
-  var maxN = Math.max(4, Math.min(15, Math.floor((W - padL - 56) / 42)));
-  var candles = all.slice(-maxN);
+  /* ---- 可视窗口：平移/缩放（市面股票软件同款交互，见 bindKlineEvents） ----
+   * 首次进入按屏宽自适应；跨天新增蜡烛且原本贴着最右端时自动跟随最新；
+   * 窗口任何时刻都钳制在数据范围内，不会拖出空白区。 */
+  var N = all.length;
+  if (!klineView.count) klineView.count = klineAutoN();
+  if (klineView.len !== N) {
+    // 首次进入或贴着最右端时自动跟随最新蜡烛；被拖去回看历史则不跟随
+    if (!klineView.len || klineView.right >= klineView.len - 1) klineView.right = N - 1;
+    klineView.len = N;
+  }
+  klineView.count = Math.max(4, Math.min(klineView.count, N));
+  klineView.right = Math.max(Math.min(klineView.right, N - 1), Math.min(klineView.count - 1, N - 1));
+  var candles = all.slice(klineView.right - klineView.count + 1, klineView.right + 1);
   // "初始"锚点：历史长了会被可视窗口自然挤出，只有真的在窗口里才计入天数
   var hasInit = !!(candles[0] && candles[0].isInit);
   var spanEl = $('klineSpan');
   if (spanEl) {
-    spanEl.textContent = '最近 ' + (candles.length - (hasInit ? 1 : 0)) + ' 日（' +
+    spanEl.textContent = (klineView.right < N - 1 ? '回看 ' : '最近 ') +
+      (candles.length - (hasInit ? 1 : 0)) + ' 日（' +
       candles[0].label + ' ~ ' + candles[candles.length - 1].label + '）';
   }
 
@@ -2010,24 +2047,128 @@ function klineHit(clientX, cv) {
   var i = Math.floor((x - klineGeom.padL) / klineGeom.slot);
   return Math.max(0, Math.min(klineGeom.n - 1, i));
 }
+/* ---------- K 线平移 / 缩放交互（市面股票软件同款） ----------
+ *   鼠标：按住左右拖动 = 平移（可拉到一两年前的历史）；
+ *         滚轮 = 以最右端为锚缩放；悬停 = 蜡烛详情；
+ *         双击 = 回到今天（恢复自适应天数）。
+ *   触屏：单指拖动 = 平移（先点按出详情、拖动超过阈值转为平移）；
+ *         双指捏合 = 缩放；双击 = 回到今天。
+ * 窗口钳制在数据范围内：拖不出去、缩不超过全部历史。 */
 (function bindKlineEvents() {
   var cv = $('klineChart');
   if (!cv) return;
+
+  function clampView(N) {
+    klineView.count = Math.max(4, Math.min(klineView.count, N));
+    klineView.right = Math.max(Math.min(klineView.right, N - 1), Math.min(klineView.count - 1, N - 1));
+  }
+  /* 缩放：factor < 1 放大（可见天数变少），> 1 缩小（可见天数变多） */
+  function klineZoom(factor) {
+    var N = buildDailyCandles(Date.now()).length;
+    klineView.count = Math.round(klineView.count * factor);
+    clampView(N);
+    klineHover = -1;
+    drawKlineChart();
+  }
+  /* 平移：px > 0 内容右移（回看更早历史），px < 0 前进 */
+  function klinePan(px) {
+    var N = buildDailyCandles(Date.now()).length;
+    klineView.dragAcc += px;
+    var slot = (klineGeom && klineGeom.slot) || 40;
+    var delta = Math.trunc(klineView.dragAcc / slot);   // 累计像素凑满一根蜡烛才跳，保证丝滑不丢步
+    if (!delta) return;
+    klineView.dragAcc -= delta * slot;
+    var nr = Math.max(Math.min(klineView.right - delta, N - 1), Math.min(klineView.count - 1, N - 1));
+    if (nr !== klineView.right) {
+      klineView.right = nr;
+      klineHover = -1;
+      drawKlineChart();
+    }
+  }
+  function klineReset() {
+    klineView.count = klineAutoN();
+    klineView.right = klineView.len - 1;
+    klineView.dragAcc = 0;
+    klineHover = -1;
+    drawKlineChart();
+  }
+
+  /* ---- 鼠标：拖动平移 / 悬停详情 / 滚轮缩放 / 双击回今天 ---- */
+  var drag = null;   // { x, moved }
+  cv.addEventListener('mousedown', function (e) {
+    drag = { x: e.clientX, moved: false };
+    e.preventDefault();
+  });
   cv.addEventListener('mousemove', function (e) {
+    if (drag) {
+      var dx = e.clientX - drag.x;
+      drag.x = e.clientX;
+      if (dx) { drag.moved = true; klineHover = -1; klinePan(dx); }
+      return;
+    }
     var i = klineHit(e.clientX, cv);
     if (i !== klineHover) { klineHover = i; drawKlineChart(); }
   });
+  window.addEventListener('mouseup', function () { drag = null; });
   cv.addEventListener('mouseleave', function () {
+    drag = null;
     if (klineHover !== -1) { klineHover = -1; drawKlineChart(); }
   });
+  cv.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    klineZoom(e.deltaY > 0 ? 1.25 : 0.8);
+  }, { passive: false });
+  cv.addEventListener('dblclick', klineReset);
+
+  /* ---- 触屏：单指平移 / 双指捏合缩放 ---- */
+  function tDist(e) {
+    var dx = e.touches[0].clientX - e.touches[1].clientX;
+    var dy = e.touches[0].clientY - e.touches[1].clientY;
+    return Math.sqrt(dx * dx + dy * dy) || 1;
+  }
+  var tDrag = null;    // { x, moved } 单指
+  var tPinch = null;   // { d0, c0 } 双指
   cv.addEventListener('touchstart', function (e) {
-    if (!e.touches || !e.touches.length) return;
-    klineHover = klineHit(e.touches[0].clientX, cv);
-    drawKlineChart();
+    if (e.touches.length === 1) {
+      tDrag = { x: e.touches[0].clientX, moved: false };
+      klineHover = klineHit(e.touches[0].clientX, cv);
+      drawKlineChart();
+    } else if (e.touches.length >= 2) {
+      tDrag = null;
+      tPinch = { d0: tDist(e), c0: klineView.count };
+    }
   }, { passive: true });
-  cv.addEventListener('touchend', function () {
+  cv.addEventListener('touchmove', function (e) {
+    if (tPinch && e.touches.length >= 2) {
+      var nc = Math.max(4, Math.round(tPinch.c0 * tPinch.d0 / tDist(e)));   // 双指张开=放大，捏合=缩小
+      if (nc !== klineView.count) {
+        klineView.count = nc;
+        clampView(buildDailyCandles(Date.now()).length);
+        klineHover = -1;
+        drawKlineChart();
+      }
+      return;
+    }
+    if (tDrag && e.touches.length === 1) {
+      var dx = e.touches[0].clientX - tDrag.x;
+      tDrag.x = e.touches[0].clientX;
+      if (dx) {
+        if (!tDrag.moved && Math.abs(dx) < 3) return;   // 微小抖动仍算点按，不出详情冲突
+        tDrag.moved = true;
+        klineHover = -1;
+        klinePan(dx);
+      }
+    }
+  }, { passive: true });
+  function endTouch() {
+    tDrag = null; tPinch = null;
     if (klineHover !== -1) { klineHover = -1; drawKlineChart(); }
-  }, { passive: true });
+  }
+  cv.addEventListener('touchend', endTouch, { passive: true });
+  cv.addEventListener('touchcancel', endTouch, { passive: true });
+
+  // 暴露给控制台/自动化测试：klineNav.zoom(0.5) / klineNav.pan(px) / klineNav.reset()
+  window.klineNav = { zoom: klineZoom, pan: klinePan, reset: klineReset, view: klineView };
 })();
 
 function drawCharts(nowMs) {
